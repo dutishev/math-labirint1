@@ -31,6 +31,9 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as pdf_canvas
 
 from tasks_bank import TASK_BANK
+import traceback
+
+
 
 # ======================================================================
 # НАСТРОЙКИ
@@ -38,6 +41,11 @@ from tasks_bank import TASK_BANK
 GRADES = [5, 6, 7, 8]
 TOPICS = {"decimal": "десятичные дроби", "fraction": "обыкновенные дроби"}
 MAX_LABEL_LEN = 9        # максимальная длина ответа на коридоре (символов)
+GAP_X = 20 * mm
+GAP_Y = 12 * mm
+DIAG_LABEL_W = 9.0 * mm    # длина подписи вдоль диагонали
+DIAG_LABEL_H = 4.6 * mm    # высота подписи поперёк диагонали
+DIAG_LABEL_T = 0.28        # где на коридоре стоит подпись (0 — верхний конец)
 MAX_DENOMINATOR = 200    # слишком громоздкие дроби в коридор не пускаем
 RENDER_DPI = 300         # качество формул в PDF
 
@@ -196,16 +204,7 @@ def evaluate(node):
         if b == 0 and e < 0:
             raise ValueError("ноль в отрицательной степени")
         return b ** int(e)
-    op, a, b = node[1], evaluate(node[2]), evaluate(node[3])
-    if op == "+":
-        return a + b
-    if op == "-":
-        return a - b
-    if op == "*":
-        return a * b
-    if b == 0:
-        raise ValueError("деление на ноль")
-    return a / b
+    return _apply(node[1], evaluate(node[2]), evaluate(node[3]))
 
 
 def strip_par(node):
@@ -317,11 +316,12 @@ def answer_ok(v, topic):
 # ======================================================================
 @dataclass
 class BankTask:
-    text: str           # исходная запись
-    tex: str            # формула для печати
-    value: Fraction     # точный ответ
-    answer: str         # ответ в виде строки
+    text: str
+    tex: str
+    value: Fraction
+    answer: str
     difficulty: float
+    node: tuple = None    # разобранное выражение — по нему строятся ловушки
 
 
 def _split_item(item):
@@ -344,56 +344,253 @@ def get_pool(grade, topic):
             continue
         if not answer_ok(val, topic):
             continue
-        pool.append(BankTask(expr, to_tex(node), val, format_answer(val, topic), complexity(node)))
+        pool.append(BankTask(expr, to_tex(node), val, format_answer(val, topic),
+                             complexity(node), node))
     return tuple(pool)
+        
 
 
 # ======================================================================
-# 4. ЛОВУШКИ — правдоподобные неправильные ответы (типичные ошибки)
+# 4. ЛОВУШКИ — неправильные ответы, похожие на типичные ошибки учеников
 # ======================================================================
-def make_distractors(value, topic, allow_negative, k=6):
-    used, out = {format_answer(value, topic)}, []
+#
+# Случайные числа рядом с ответом видны сразу: правильный ответ оказывается
+# единственным «аккуратным» числом в компании странных, и ученик начинает
+# угадывать по внешнему виду. Поэтому ловушки строятся по моделям ошибок —
+# так, как ошибаются на самом деле:
+#
+#   * запятая не там: забыл поставить, сдвинул на разряд, сбился в знаках
+#     после запятой при умножении;
+#   * сложение в столбик без выравнивания по запятой;
+#   * пример не дорешан: потеряно последнее действие или одно слагаемое;
+#   * счёт слева направо без учёта порядка действий;
+#   * ошибка в знаке;
+#   * дроби: числители и знаменатели сложены отдельно, общий знаменатель
+#     найден, а числитель не домножен, дробь не перевёрнута при делении,
+#     результат не сокращён.
+#
+# Ловушки детерминированы: один и тот же пример всегда даёт один и тот же
+# набор типичных ошибок, поэтому лабиринт воспроизводим.
 
-    def try_add(cand):
-        if len(out) >= k or (cand < 0 and not allow_negative) or not answer_ok(cand, topic):
+
+def _apply(op, a, b):
+    """Одно действие. Общее для evaluate и для моделей ошибок."""
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if b == 0:
+        raise ValueError("деление на ноль")
+    return a / b
+
+
+def _try(fn, *args):
+    """Вычислить, не падая на делении на ноль и прочих запретах."""
+    try:
+        return fn(*args)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def _decimal_digits(node):
+    """Сколько знаков после запятой в числах поддерева."""
+    t = node[0]
+    if t == "num":
+        return decimal_places(node[1]) or 0
+    if t in ("par", "neg"):
+        return _decimal_digits(node[1])
+    if t == "bin":
+        return _decimal_digits(node[2]) + _decimal_digits(node[3])
+    return 0
+
+
+def _eval_left_to_right(node):
+    """Значение примера, если считать строго слева направо."""
+    if node[0] == "bin":
+        return _apply(node[1], _eval_left_to_right(node[2]),
+                      _eval_left_to_right(node[3]))
+    return evaluate(node)
+
+
+def _partial_steps(node):
+    """Промежуточные результаты цепочки: 'a + b + c' -> a + b."""
+    out = []
+    if node[0] == "bin":
+        left = node[2]
+        if left[0] == "bin":
+            v = _try(evaluate, left)
+            if v is not None:
+                out.append(v)
+        out.extend(_partial_steps(left))
+    return out
+
+
+def _dropped_terms(node):
+    """Потерянная часть примера: 'a + b * c' -> b * c."""
+    out = []
+    if node[0] == "bin":
+        right = node[3]
+        if right[0] == "bin":
+            v = _try(evaluate, right)
+            if v is not None:
+                out.append(v)
+        out.extend(_dropped_terms(right))
+    return out
+
+
+# ---------- модели ошибок для десятичных дробей ----------
+
+def _comma_errors(node, value):
+    """Запятая не там: забыл поставить, сдвинул на разряд, сбился в знаках."""
+    out = []
+    top = strip_par(node)
+    if top[0] == "bin" and top[1] in "*:":
+        places = _decimal_digits(top)
+        if places:
+            out.append(value * 10 ** places)              # запятую забыл совсем
+            if places > 1:
+                out.append(value * 10 ** (places - 1))    # сбился на один знак
+    out.append(value * 10)                                # сдвиг на разряд
+    out.append(value / 10)
+    return out
+
+
+def _alignment_errors(node):
+    """Сложение «в столбик» без выравнивания по запятой."""
+    out = []
+    top = strip_par(node)
+    if top[0] != "bin" or top[1] not in "+-":
+        return out
+    a, b = _try(evaluate, top[2]), _try(evaluate, top[3])
+    if a is None or b is None:
+        return out
+    for left, right in ((a * 10, b), (a, b * 10)):
+        v = _try(_apply, top[1], left, right)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+# ---------- модели ошибок для обыкновенных дробей ----------
+
+def _fraction_errors(node):
+    """Классические промахи при действиях с дробями."""
+    out = []
+    top = strip_par(node)
+    if top[0] != "bin":
+        return out
+    op = top[1]
+    a, b = _try(evaluate, top[2]), _try(evaluate, top[3])
+    if a is None or b is None:
+        return out
+    n1, d1, n2, d2 = a.numerator, a.denominator, b.numerator, b.denominator
+
+    if op in "+-":
+        sign = 1 if op == "+" else -1
+        if d1 + d2:
+            out.append(Fraction(n1 + sign * n2, d1 + d2))   # сложил знаменатели
+        lcm = d1 * d2 // math.gcd(d1, d2)
+        out.append(Fraction(n1 + sign * n2, lcm))           # забыл домножить числитель
+    elif op == "*":
+        if d1 + d2:
+            out.append(Fraction(n1 + n2, d1 + d2))
+    elif op == ":":
+        out.append(a * b)                                   # не перевернул дробь
+        if a != 0:
+            out.append(b / a)                               # перевернул не ту
+        if a * b != 0:
+            out.append(1 / (a * b))                         # перевернул обе
+    return out
+
+
+def _unreduced_forms(value):
+    """Несокращённая запись ответа: 1/2 -> 2/4, 2 1/3 -> 2 2/6."""
+    if value.denominator == 1:
+        return []
+    out = []
+    sign = "-" if value < 0 else ""
+    v = abs(value)
+    whole, rest = divmod(v.numerator, v.denominator)
+    for m in (2, 3):
+        d = v.denominator * m
+        if d > MAX_DENOMINATOR * 2:
+            continue
+        tail = f"{rest * m}/{d}"
+        s = f"{sign}{whole} {tail}" if whole else f"{sign}{tail}"
+        if len(s) <= MAX_LABEL_LEN:
+            out.append(s)
+    return out
+
+
+# ---------- общие модели ----------
+
+def _precedence_errors(node, value):
+    """Считал строго слева направо, не глядя на порядок действий."""
+    v = _try(_eval_left_to_right, node)
+    return [] if v is None or v == value else [v]
+
+
+def _unfinished_errors(node):
+    """Пример не дорешан: потеряно последнее действие или одно слагаемое."""
+    return _partial_steps(node) + _dropped_terms(node)
+
+
+def make_distractors(value, topic, allow_negative, k=6, node=None):
+    """k правдоподобных неправильных ответов к примеру с ответом value.
+
+    node — разобранное выражение, по нему считаются ошибки. Без него
+    остаются только общие промахи: сдвиг запятой и соседний разряд.
+    """
+    used = {format_answer(value, topic)}
+    out = []
+
+    def add(cand):
+        """Добавить ответ, заданный точным значением."""
+        if cand is None or len(out) >= k or (cand < 0 and not allow_negative):
+            return
+        if not answer_ok(cand, topic):
             return
         s = format_answer(cand, topic)
         if s not in used:
             used.add(s)
             out.append(s)
 
-    typical, other = [], []
+    def add_text(s):
+        """Готовый текст ответа: несокращённую дробь числом не задать."""
+        if s and len(out) < k and s not in used and len(s) <= MAX_LABEL_LEN:
+            used.add(s)
+            out.append(s)
+
+    # --- 1. ошибки, посчитанные по самому примеру ---
+    if node:
+        if topic == "decimal":
+            for cand in _comma_errors(node, value) + _alignment_errors(node):
+                add(cand)
+        else:
+            for cand in _fraction_errors(node):
+                add(cand)
+            for s in _unreduced_forms(value):
+                add_text(s)
+        for cand in _precedence_errors(node, value) + _unfinished_errors(node):
+            add(cand)
+
+    # --- 2. ошибка в знаке ---
+    if allow_negative and value != 0:
+        add(-value)
+
+    # --- 3. близкие промахи, если моделей не хватило ---
     if topic == "decimal":
         step = Fraction(1, 10 ** (decimal_places(value) or 0))
-        typical += [value * 10, value / 10]                       # запятая не там
-        other += [value + step, value - step, value + 1, value - 1,
-                  value + Fraction(1, 10), value - Fraction(1, 10), value * 100, value / 100]
+        near = [value + step, value - step, value * 10, value / 10,
+                value * 100, value / 100]
     else:
         d = value.denominator
-        if value != 0:
-            typical.append(1 / value)                             # перевернули дробь
-        if d > 1:
-            typical += [value + Fraction(1, d), value - Fraction(1, d)]
-            other += [value + 1, value - 1, value * 2, value / 2,
-                      Fraction(value.numerator, d + 1), Fraction(value.numerator + 1, d + 1)]
-        else:
-            typical += [value + 1, value - 1]
-            other += [value * 2, value + Fraction(1, 2), value - Fraction(1, 2), value + 2]
-    if allow_negative and value != 0:
-        typical.append(-value)                                    # ошибка в знаке
-    random.shuffle(typical)
-    random.shuffle(other)
-    for cand in typical + other:
-        try_add(cand)
-
-    if topic == "decimal":
-        step = Fraction(1, 10 ** (decimal_places(value) or 0))
-    else:
-        step = Fraction(1, value.denominator if value.denominator > 1 else random.choice([2, 3, 4]))
-    for _ in range(300):
-        if len(out) >= k:
-            break
-        try_add(value + random.choice([-1, 1]) * step * random.randint(2, 12))
+        near = [value + Fraction(1, max(d, 2)), value - Fraction(1, max(d, 2)),
+                Fraction(value.numerator + 1, d), Fraction(value.numerator, d + 1)]
+    for cand in near:
+        add(cand)
     return out
 
 
@@ -408,7 +605,8 @@ class MathMaze:
     def __init__(self, cols, rows, topic, grade):
         self.cols, self.rows, self.topic, self.grade = cols, rows, topic, grade
         self.n = cols * rows
-        self.nb = {i: [] for i in range(self.n)}
+        self.nb = {i: [] for i in range(self.n)}      # все коридоры
+        self.nb4 = {i: [] for i in range(self.n)}     # только по сторонам
         for r in range(rows):
             for c in range(cols):
                 i = r * cols + c
@@ -416,12 +614,38 @@ class MathMaze:
                     self._link(i, i + 1)
                 if r + 1 < rows:
                     self._link(i, i + cols)
-        self.edges = sorted((a, b) for a in range(self.n) for b in self.nb[a] if a < b)
+        self.edges = self.build_edges()
         self.path, self.task, self.traps, self.label = [], {}, {}, {}
 
-    def _link(self, a, b):
+    def _link(self, a, b, diag=False):
         self.nb[a].append(b)
         self.nb[b].append(a)
+        if not diag:
+            self.nb4[a].append(b)
+            self.nb4[b].append(a)
+
+    def _unlink(self, a, b):
+        if b in self.nb[a]:
+            self.nb[a].remove(b)
+        if a in self.nb[b]:
+            self.nb[b].remove(a)
+
+    def build_edges(self):
+        self.edges = sorted((a, b) for a in range(self.n)
+                            for b in self.nb[a] if a < b)
+        return self.edges
+
+    def is_diag(self, e):
+        """Коридор идёт по диагонали, а не по стороне клетки."""
+        return abs(e[0] - e[1]) not in (1, self.cols)
+
+    def square_of(self, e):
+        """Левый верхний угол квадрата 2x2, в котором лежит диагональ."""
+        u, v = e
+        return u if v - u == self.cols + 1 else u - 1
+
+    def _diags_of(self, sq):
+        return ((sq, sq + self.cols + 1), (sq + 1, sq + self.cols))
 
     @property
     def start(self):
@@ -432,23 +656,30 @@ class MathMaze:
         return self.path[-1]
 
     def path_edges(self):
+        """Пары соседних клеток правильного пути — это и есть верный маршрут."""
         return {tuple(sorted(e)) for e in zip(self.path, self.path[1:])}
 
     # ---------- правильный путь ----------
-    def _random_path(self, target, budget=4000):
-        last_row = range((self.rows - 1) * self.cols, self.n)
-        path, inside, steps = [0], {0}, [0]
+    def _random_path(self, start, goal, target, budget=25000):
+        """Маршрут из start в goal длиной не меньше target.
+
+        Клетки маршрута не касаются друг друга по сторонам, поэтому обойти
+        финиш и вернуться к нему нельзя: дойдя до goal раньше срока, поиск
+        откатывается и ищет другой вариант.
+        """
+        path, inside, steps = [start], {start}, [0]
 
         def can_go(nxt, tail):
-            return nxt not in inside and all(x == tail or x not in inside for x in self.nb[nxt])
+            return nxt not in inside and all(x == tail or x not in inside
+                                             for x in self.nb4[nxt])
 
         def dfs():
             steps[0] += 1
             if steps[0] > budget:
                 return False
             tail = path[-1]
-            if tail in last_row and len(path) >= target:
-                return True
+            if tail == goal:
+                return len(path) >= target      # рано пришли — назад
             options = self.nb[tail][:]
             random.shuffle(options)
             for nxt in options:
@@ -461,17 +692,66 @@ class MathMaze:
 
         return path if dfs() else None
 
+
     def generate_path(self):
-        target = int(self.n * 0.65)
-        while target >= self.rows:
-            for _ in range(12):
-                p = self._random_path(target)
-                if p:
-                    self.path = p
-                    return p
-            target -= 1
-        self.path = [r * self.cols for r in range(self.rows)]   # запасной: прямо вниз
+        """Старт — левый верхний угол, финиш — правый нижний.
+        Длина и форма маршрута случайны, поэтому и число верных ответов
+        меняется от лабиринта к лабиринту."""
+        start, goal = 0, self.n - 1
+        span = (goal // self.cols) + (goal % self.cols)   # кратчайший путь
+        lo = max(span, 4)
+        hi = max(lo, int(self.n * 0.7))
+        target = random.randint(lo, hi)
+        tries = 0
+        while target >= lo and tries < 500:
+            tries += 1
+            p = self._random_path(start, goal, target)
+            if p:
+                self.path = p
+                return p
+            if tries % 15 == 0:
+                target -= 1                    # не выходит — просим короче
+        # запасной маршрут: верхняя строка, затем правый столбец
+        self.path = list(range(self.cols)) + \
+                    [r * self.cols + self.cols - 1 for r in range(1, self.rows)]
         return self.path
+
+    def _path_ok(self):
+        """Путь не касается сам себя по сторонам клеток."""
+        ps = set(self.path)
+        for i, c in enumerate(self.path):
+            for x in self.nb4[c]:
+                if x in ps and abs(self.path.index(x) - i) != 1:
+                    return False
+        return True
+
+    def diagonalize(self, want=2):
+        """Склеивает пару шагов в один диагональный, чтобы верный ответ
+        иногда стоял на диагональном коридоре."""
+        for _ in range(60):
+            if len(self.path) <= self.rows + 2:
+                break
+            if sum(1 for e in self.path_edges() if self.is_diag(e)) >= want:
+                break
+            i = random.randrange(len(self.path) - 2)
+            u, v = self.path[i], self.path[i + 2]
+            if v not in self.nb[u] or abs(u - v) not in (self.cols - 1, self.cols + 1):
+                continue                        # u и v не диагональные соседи
+            old = self.path
+            self.path = self.path[:i + 1] + self.path[i + 2:]
+            if not self._path_ok():
+                self.path = old
+        return self.path
+
+    def add_diagonals(self):
+        """Обе диагонали в каждом квадрате 2x2 — диагональный ход есть у каждой клетки."""
+        for r in range(self.rows - 1):
+            for c in range(self.cols - 1):
+                a = r * self.cols + c
+                self._link(a, a + self.cols + 1, diag=True)      # «\»
+                self._link(a + 1, a + self.cols, diag=True)      # «/»
+        return self.build_edges()   
+
 
     # ---------- задачи и подписи коридоров ----------
     def fill(self, pool):
@@ -498,7 +778,7 @@ class MathMaze:
 
         for cell, t in self.task.items():
             allow_neg = self.grade >= 7 or t.value < 0
-            self.traps[cell] = make_distractors(t.value, self.topic, allow_neg)
+            self.traps[cell] = make_distractors(t.value, self.topic, allow_neg, k=10, node=t.node)
 
         self._path_set = set(self.path)
         self.label = {}
@@ -530,7 +810,7 @@ class MathMaze:
                 if cand not in bad:
                     return cand
         t = self.task[owners[0]]
-        for cand in make_distractors(t.value, self.topic, True, k=40):
+        for cand in make_distractors(t.value, self.topic, True, k=40, node=t.node):
             if cand not in bad:
                 return cand
         return "?"
@@ -541,8 +821,21 @@ def create_maze(topic, grade, cols, rows):
     if len(pool) < 8:
         raise ValueError(f"В банке «{grade}_{topic}» слишком мало подходящих задач ({len(pool)}).")
     maze = MathMaze(cols, rows, topic, grade)
+    maze.add_diagonals()
     maze.generate_path()
-    return maze.fill(pool)
+    maze.diagonalize()
+    maze.fill(pool)
+
+    for cell in range(maze.n):
+        labs = [lab for e, lab in maze.label.items() if cell in e]
+        if len(labs) != len(set(labs)):
+            raise ValueError(f"В клетке {cell} повторяются подписи: {labs}")
+        if cell in maze.task and maze.task[cell].answer in labs:
+            if maze.task[cell].answer != maze.label.get(
+                    tuple(sorted((cell, maze.path[maze.path.index(cell) + 1])))) \
+                    if cell in maze.path[:-1] else True:
+                raise ValueError(f"В клетке {cell} верный ответ стоит не на том коридоре")
+    return maze
 
 
 # ======================================================================
@@ -569,6 +862,49 @@ def draw_tex(c, tex, cx, cy, max_w, max_h, fontsize):
     w, h = w * s, h * s
     c.drawImage(img, cx - w / 2, cy - h / 2, w, h, mask="auto")
 
+@lru_cache(maxsize=8192)
+def tex_size(tex, fontsize):
+    """Ширина и высота формулы в точках при данном кегле."""
+    img = ImageReader(io.BytesIO(render_tex(tex, fontsize)))
+    w_px, h_px = img.getSize()
+    return w_px * 72 / RENDER_DPI, h_px * 72 / RENDER_DPI
+
+
+def fit_size(tex, max_w, max_h, start=11.0, min_size=5.0, base=12.0):
+    """Кегль, при котором формула влезает в рамку. mathtext масштабируется
+    линейно, поэтому хватает одного замера."""
+    w, h = tex_size(tex, base)
+    if w <= 0 or h <= 0:
+        return start
+    return max(min_size, min(start, base * min(max_w / w, max_h / h)))
+
+
+def draw_tex_fit(c, tex, cx, cy, max_w, max_h, start=11.0, angle=0.0):
+    """Рисует формулу подобранным кеглем; angle — поворот для диагоналей."""
+    size = round(fit_size(tex, max_w, max_h, start) * 2) / 2
+    img = ImageReader(io.BytesIO(render_tex(tex, size)))
+    w, h = tex_size(tex, size)
+    s = min(1.0, max_w / w, max_h / h)
+    c.saveState()
+    c.translate(cx, cy)
+    c.rotate(angle)
+    c.drawImage(img, -w * s / 2, -h * s / 2, w * s, h * s, mask="auto")
+    c.restoreState()
+
+
+def draw_tex_rot(c, tex, cx, cy, max_w, max_h, fontsize, angle):
+    """Как draw_tex, но с поворотом на angle градусов — для диагональных коридоров."""
+    img = ImageReader(io.BytesIO(render_tex(tex, fontsize)))
+    w_px, h_px = img.getSize()
+    w, h = w_px * 72 / RENDER_DPI, h_px * 72 / RENDER_DPI
+    s = min(1.0, max_w / w, max_h / h)
+    w, h = w * s, h * s
+    c.saveState()
+    c.translate(cx, cy)
+    c.rotate(angle)
+    c.drawImage(img, -w / 2, -h / 2, w, h, mask="auto")
+    c.restoreState()
+
 
 def fit_font(text, font, size, max_w, min_size=8):
     while size > min_size and pdfmetrics.stringWidth(text, font, size) > max_w:
@@ -578,7 +914,7 @@ def fit_font(text, font, size, max_w, min_size=8):
 
 def draw_maze_page(c, maze, title, answers=False):
     pw, ph = A4
-    margin, gx, gy = 12 * mm, 17 * mm, 11 * mm
+    margin, gx, gy = 12 * mm, GAP_X, GAP_Y
     top, bottom = ph - 30 * mm, 14 * mm
     cols, rows = maze.cols, maze.rows
     cw = (pw - 2 * margin - (cols - 1) * gx) / cols
@@ -625,23 +961,107 @@ def draw_maze_page(c, maze, title, answers=False):
 
     # ---- коридоры с ответами ----
     corr_h, corr_w, ov = min(ch * 0.42, 13 * mm), min(cw * 0.42, 22 * mm), lw * 0.75
-    for a, b in maze.edges:
+    diag_w = min(gy * 0.55, ch * 0.26)     # ширина диагонального коридора
+    case = 0.85 * mm                       # белая окантовка «верхней» диагонали
+    din = min(3 * mm, min(cw, ch) * 0.12)
+
+    def geometry(a, b):
+        """Полигон, окантовка (только у диагоналей), края и место подписи."""
         xa, ya = cell_xy(a)
         xb, yb = cell_xy(b)
-        c.setFillColorRGB(*(corr_green if answers and (a, b) in pedges else (1, 1, 1)))
         if b == a + 1:                                   # горизонтальный
             x1, x2, cy = xa + cw, xb, ya + ch / 2
-            c.rect(x1 - ov, cy - corr_h / 2, (x2 - x1) + 2 * ov, corr_h, fill=1, stroke=0)
-            c.line(x1, cy + corr_h / 2, x2, cy + corr_h / 2)
-            c.line(x1, cy - corr_h / 2, x2, cy - corr_h / 2)
-            box = ((x1 + x2) / 2, cy, (x2 - x1) - 1.5 * mm, corr_h - 1.5 * mm)
-        else:                                            # вертикальный
+            poly = [(x1 - ov, cy - corr_h / 2), (x2 + ov, cy - corr_h / 2),
+                    (x2 + ov, cy + corr_h / 2), (x1 - ov, cy + corr_h / 2)]
+            lines = [((x1, cy + corr_h / 2), (x2, cy + corr_h / 2)),
+                     ((x1, cy - corr_h / 2), (x2, cy - corr_h / 2))]
+            return poly, None, lines, ((x1 + x2) / 2, cy, gx - 1.6 * mm,
+                                       corr_h - 1.6 * mm, 0.0)
+        if b == a + cols:                                # вертикальный
             cx, y1, y2 = xa + cw / 2, yb + ch, ya
-            c.rect(cx - corr_w / 2, y1 - ov, corr_w, (y2 - y1) + 2 * ov, fill=1, stroke=0)
-            c.line(cx - corr_w / 2, y1, cx - corr_w / 2, y2)
-            c.line(cx + corr_w / 2, y1, cx + corr_w / 2, y2)
-            box = (cx, (y1 + y2) / 2, corr_w - 1.5 * mm, (y2 - y1) - 1.5 * mm)
-        draw_tex(c, fmt_tex(maze.label[(a, b)]), *box, fontsize=11)
+            poly = [(cx - corr_w / 2, y1 - ov), (cx + corr_w / 2, y1 - ov),
+                    (cx + corr_w / 2, y2 + ov), (cx - corr_w / 2, y2 + ov)]
+            lines = [((cx - corr_w / 2, y1), (cx - corr_w / 2, y2)),
+                     ((cx + corr_w / 2, y1), (cx + corr_w / 2, y2))]
+            return poly, None, lines, (cx, (y1 + y2) / 2, corr_w - 1.6 * mm,
+                                       gy - 1.6 * mm, 0.0)
+        # диагональный: a — всегда верхняя клетка
+        if xb > xa:                                      # «\»
+            p1 = (xa + cw - din, ya + din)
+            p2 = (xb + din, yb + ch - din)
+        else:                                            # «/»
+            p1 = (xa + din, ya + din)
+            p2 = (xb + cw - din, yb + ch - din)
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        L = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / L, dy / L                          # вдоль коридора
+        hx, hy = -uy * diag_w / 2, ux * diag_w / 2       # поперёк, полширины
+        kx, ky = -uy * (diag_w / 2 + case), ux * (diag_w / 2 + case)
+        poly = [(p1[0] + hx, p1[1] + hy), (p2[0] + hx, p2[1] + hy),
+                (p2[0] - hx, p2[1] - hy), (p1[0] - hx, p1[1] - hy)]
+        casing = [(p1[0] + kx, p1[1] + ky), (p2[0] + kx, p2[1] + ky),
+                  (p2[0] - kx, p2[1] - ky), (p1[0] - kx, p1[1] - ky)]
+        lines = [((p1[0] + hx, p1[1] + hy), (p2[0] + hx, p2[1] + hy)),
+                 ((p1[0] - hx, p1[1] - hy), (p2[0] - hx, p2[1] - hy))]
+        # подпись — в ближней к своей клетке части коридора, до перекрестка
+        slot = min(10.5 * mm, 0.52 * L)
+        ang = math.degrees(math.atan2(dy, dx))
+        if ang > 90:                    # коридор обойдён справа налево —
+            ang -= 180                  # разворачиваем текст, линия та же
+        elif ang < -90:
+            ang += 180
+        lab = (p1[0] + ux * slot / 2, p1[1] + uy * slot / 2,
+               slot - 1.2 * mm, diag_w - 1.5 * mm, ang)
+        return poly, casing, lines, lab
+
+    shapes = [(a, b) + geometry(a, b) for a, b in maze.edges]
+
+    def fill_poly(poly, rgb):
+        c.setFillColorRGB(*rgb)
+        p = c.beginPath()
+        p.moveTo(*poly[0])
+        for pt in poly[1:]:
+            p.lineTo(*pt)
+        p.close()
+        c.drawPath(p, fill=1, stroke=0)
+
+    def stroke_edges(lines):
+        c.setStrokeColorRGB(0, 0, 0)
+        for (x1, y1), (x2, y2) in lines:
+            c.line(x1, y1, x2, y2)
+
+    def color_of(a, b):
+        return corr_green if answers and (a, b) in pedges else (1, 1, 1)
+
+    # --- проход 1: коридоры по сторонам ---
+    for a, b, poly, casing, lines, lab in shapes:
+        if casing is None:
+            fill_poly(poly, color_of(a, b))
+    for a, b, poly, casing, lines, lab in shapes:
+        if casing is None:
+            stroke_edges(lines)
+
+    # --- проход 2: диагонали, нижние и верхние ---
+    under, over = [], []
+    for a, b, poly, casing, lines, lab in shapes:
+        if casing is None:
+            continue
+        d1, d2 = maze._diags_of(maze.square_of((a, b)))
+        (over if (a, b) == d1 else under).append((a, b, poly, casing, lines, lab))
+
+    for a, b, poly, casing, lines, lab in under:
+        fill_poly(poly, color_of(a, b))
+        stroke_edges(lines)
+
+    for a, b, poly, casing, lines, lab in over:
+        fill_poly(casing, (1, 1, 1))     # окантовка стирает нижнюю диагональ
+        fill_poly(poly, color_of(a, b))
+        stroke_edges(lines)
+
+    # --- проход 3: подписи поверх всего ---
+    for a, b, poly, casing, lines, lab in shapes:
+        lx, ly, lw, lh, ang = lab
+        draw_tex_fit(c, fmt_tex(maze.label[(a, b)]), lx, ly, lw, lh, 11.0, ang)
 
     # ---- содержимое клеток ----
     for i in range(maze.n):
@@ -668,8 +1088,9 @@ def draw_maze_page(c, maze, title, answers=False):
             c.drawCentredString(bx, by - 2.6, str(maze.path.index(i) + 1))
             top_pad = max(top_pad, 5.5 * mm)
         area_h = ch - top_pad - 1.5 * mm
-        draw_tex(c, maze.task[i].tex, x + cw / 2, y + 1.5 * mm + area_h / 2,
-                 cw - 5 * mm, area_h - 1.5 * mm, fontsize=15)
+        draw_tex_fit(c, maze.task[i].tex, x + cw / 2, y + 1.5 * mm + area_h / 2,
+                     cw - 5 * mm, area_h - 1.5 * mm, 15.0)
+
 
     # ---- подвал ----
     c.setFillColorRGB(0.35, 0.35, 0.35)
@@ -705,55 +1126,149 @@ app.secret_key = os.environ.get("SECRET_KEY", "maze-secret-key")
 HTML_PAGE = r"""
 <!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Математические лабиринты</title>
+<title>Математические лабиринты — генератор PDF</title>
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Segoe UI',sans-serif;background:linear-gradient(135deg,#667eea,#764ba2);min-height:100vh;padding:20px}
-.container{max-width:700px;margin:0 auto;background:#fff;border-radius:16px;padding:36px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
-header{text-align:center;margin-bottom:26px}h1{font-size:26px;color:#2c3e50;margin-bottom:6px}.sub{color:#7f8c8d;font-size:14px}
-.fg{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}label{font-weight:600;color:#34495e;font-size:14px}
-input[type=text],select{padding:11px;border:2px solid #e0e0e0;border-radius:8px;font-size:15px;width:100%}
-input:focus,select:focus{border-color:#667eea;outline:none}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
-.hint{font-size:13px;color:#888;margin:-6px 0 14px}
-.chk{display:flex;align-items:center;gap:8px;font-weight:400;margin:6px 0 4px}
-.btn{padding:16px;background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;border:none;border-radius:10px;font-size:18px;font-weight:700;cursor:pointer;width:100%;margin-top:12px}
-.btn:hover{transform:translateY(-2px);box-shadow:0 8px 25px rgba(102,126,234,.4)}
-.alert{padding:12px;border-radius:8px;margin-bottom:15px;background:#fdecea;color:#c0392b}
-footer{margin-top:24px;text-align:center;color:#999;font-size:12px;border-top:1px solid #eee;padding-top:12px}
-@media(max-width:600px){.row2,.row3{grid-template-columns:1fr}}
-</style></head><body><div class="container">
-<header><h1>🧩 Математические лабиринты</h1>
-<p class="sub">Дроби, 5–8 класс. Выберите параметры — получите PDF для печати и лист ответов.</p></header>
+:root{
+  --ink:#111;--paper:#fff;--yellow:#ffd400;--yellow-soft:#fff6c9;--muted:#5f5f5f;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Courier New",monospace;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:0 20px 56px;background:var(--paper);color:var(--ink);
+  font-family:"Helvetica Neue",Helvetica,Arial,"Segoe UI",sans-serif;font-size:16px;line-height:1.5;
+  background-image:linear-gradient(to right,rgba(17,17,17,.045) 1px,transparent 1px),
+                   linear-gradient(to bottom,rgba(17,17,17,.045) 1px,transparent 1px);
+  background-size:28px 28px;background-position:-1px -1px;
+  -webkit-font-smoothing:antialiased;
+}
+::selection{background:var(--yellow);color:var(--ink)}
+.strip{height:12px;margin:0 -20px 44px;background:var(--yellow);border-bottom:2px solid var(--ink)}
+.wrap{max-width:760px;margin:0 auto}
+
+/* ---------- шапка ---------- */
+.head{padding-bottom:26px;border-bottom:2px solid var(--ink)}
+.kicker{margin:0 0 20px;font-family:var(--mono);font-size:11px;letter-spacing:.18em;
+  text-transform:uppercase;color:var(--muted)}
+h1{margin:0 0 18px;font-size:clamp(34px,7.2vw,54px);line-height:1.16;letter-spacing:-.03em;font-weight:800}
+.mark{background:var(--yellow);padding:0 .1em}
+.lede{margin:0;max-width:54ch;color:var(--muted);font-size:16px}
+
+/* ---------- панель формы ---------- */
+.panel{position:relative;margin:36px 0 0;padding:36px 24px 24px;background:var(--paper);
+  border:2px solid var(--ink);box-shadow:8px 8px 0 var(--yellow)}
+.panel__tab{position:absolute;top:-14px;left:20px;padding:2px 10px 3px;background:var(--yellow);
+  border:2px solid var(--ink);font-family:var(--mono);font-size:11px;font-weight:700;
+  letter-spacing:.14em;text-transform:uppercase}
+
+.grid{display:grid;gap:16px 18px}
+.grid--2{grid-template-columns:1fr 1fr}
+.grid--3{grid-template-columns:1fr 1fr 1fr}
+.field{display:flex;flex-direction:column;gap:7px;min-width:0}
+label{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+.opt{font-weight:400;letter-spacing:.04em;text-transform:none;color:var(--muted)}
+
+input[type=text],select{
+  width:100%;padding:12px 14px;border:2px solid var(--ink);border-radius:0;background:var(--paper);
+  color:var(--ink);font-family:inherit;font-size:15px;line-height:1.3;
+  transition:box-shadow .12s ease;
+}
+select{
+  appearance:none;-webkit-appearance:none;padding-right:40px;cursor:pointer;
+  background-image:url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23111' stroke-width='2'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 14px center;
+}
+input[type=text]::placeholder{color:#9a9a9a}
+input[type=text]:focus,select:focus{outline:none;box-shadow:4px 4px 0 var(--yellow)}
+
+.readout{display:inline-block;margin:20px 0 22px;padding:4px 10px;background:var(--yellow-soft);
+  border:2px solid var(--ink);font-family:var(--mono);font-size:12px;letter-spacing:.04em}
+
+.check{display:flex;align-items:flex-start;gap:12px;margin:24px 0 0;padding:14px 16px;
+  border:2px solid var(--ink);background:var(--paper);cursor:pointer;font-size:14px;line-height:1.35;
+  transition:background .12s ease}
+.check:has(input:checked){background:var(--yellow-soft)}
+.check input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--ink);cursor:pointer}
+
+.btn{display:block;width:100%;margin-top:24px;padding:18px 20px;border:2px solid var(--ink);
+  background:var(--ink);color:var(--paper);font-family:inherit;font-size:14px;font-weight:800;
+  letter-spacing:.06em;text-transform:uppercase;cursor:pointer;box-shadow:6px 6px 0 var(--yellow);
+  transition:background .12s ease,color .12s ease,box-shadow .12s ease,transform .12s ease}
+.btn:hover{background:var(--yellow);color:var(--ink);box-shadow:6px 6px 0 var(--ink)}
+.btn:active{transform:translate(6px,6px);box-shadow:none}
+.btn:focus-visible{outline:3px solid var(--yellow);outline-offset:3px}
+
+.alert{margin:28px 0 0;padding:14px 18px;background:var(--yellow);border:2px solid var(--ink);
+  border-left:10px solid var(--ink);font-size:14px;font-weight:600}
+
+.foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 18px;margin-top:36px;
+  padding-top:16px;border-top:2px solid var(--ink);font-family:var(--mono);font-size:11px;
+  letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+
+@media(max-width:640px){
+  .grid--2,.grid--3{grid-template-columns:1fr}
+  .panel{padding:32px 16px 18px;box-shadow:6px 6px 0 var(--yellow)}
+  .foot{flex-direction:column}
+}
+</style></head><body>
+<div class="strip"></div>
+<div class="wrap">
+
+<header class="head">
+  <p class="kicker">Генератор печатных листов · 5—8 класс</p>
+  <h1>Математические<br><span class="mark">лабиринты</span></h1>
+  <p class="lede">Примеры на обыкновенные и десятичные дроби. Ученик решает пример в клетке,
+  ищет коридор со своим ответом и идёт дальше — до финиша. На выходе PDF для печати и лист ответов.</p>
+</header>
+
 {% with msgs = get_flashed_messages() %}{% for msg in msgs %}<div class="alert">{{ msg }}</div>{% endfor %}{% endwith %}
-<form action="{{ url_for('generate') }}" method="post">
-<div class="row2">
-  <div class="fg"><label>📚 Тема</label>
-    <select name="topic" id="topic">{% for key, name in topics.items() %}<option value="{{ key }}">{{ name|capitalize }}</option>{% endfor %}</select></div>
-  <div class="fg"><label>🎓 Класс</label>
-    <select name="grade" id="grade">{% for g in grades %}<option value="{{ g }}">{{ g }} класс</option>{% endfor %}</select></div>
-</div>
-<p class="hint" id="bankinfo"></p>
-<div class="row3">
-  <div class="fg"><label>↔ Столбцы</label><select name="cols"><option value="3" selected>3</option><option value="4">4</option></select></div>
-  <div class="fg"><label>↕ Строки</label><select name="rows">{% for r in [4,5,6,7] %}<option value="{{ r }}" {{ 'selected' if r == 6 }}>{{ r }}</option>{% endfor %}</select></div>
-  <div class="fg"><label>📄 Вариантов</label><select name="variants">{% for v in [1,2,3,4] %}<option value="{{ v }}">{{ v }}</option>{% endfor %}</select></div>
-</div>
-<div class="fg"><label>✏️ Заголовок (необязательно)</label>
-  <input type="text" name="title" maxlength="80" placeholder="Например: Лабиринт по дробям — 5 «Б»"></div>
-<label class="chk"><input type="checkbox" name="answers" checked> Добавить лист ответов (лабиринт с закрашенным путём)</label>
-<button class="btn" type="submit">🎲 Создать лабиринт и скачать PDF</button>
+
+<form class="panel" action="{{ url_for('generate') }}" method="post">
+  <span class="panel__tab">Параметры</span>
+
+  <div class="grid grid--2">
+    <div class="field"><label for="topic">Тема</label>
+      <select name="topic" id="topic">{% for key, name in topics.items() %}<option value="{{ key }}">{{ name|capitalize }}</option>{% endfor %}</select></div>
+    <div class="field"><label for="grade">Класс</label>
+      <select name="grade" id="grade">{% for g in grades %}<option value="{{ g }}">{{ g }} класс</option>{% endfor %}</select></div>
+  </div>
+
+  <p class="readout" id="bankinfo"></p>
+
+  <div class="grid grid--3">
+    <div class="field"><label for="cols">Столбцы</label>
+      <select name="cols" id="cols"><option value="3" selected>3</option><option value="4">4</option></select></div>
+    <div class="field"><label for="rows">Строки</label>
+      <select name="rows" id="rows">{% for r in [4,5,6,7] %}<option value="{{ r }}" {{ 'selected' if r == 6 }}>{{ r }}</option>{% endfor %}</select></div>
+    <div class="field"><label for="variants">Вариантов</label>
+      <select name="variants" id="variants">{% for v in [1,2,3,4] %}<option value="{{ v }}">{{ v }}</option>{% endfor %}</select></div>
+  </div>
+
+  <div class="field" style="margin-top:16px"><label for="title">Заголовок <span class="opt">необязательно</span></label>
+    <input id="title" type="text" name="title" maxlength="80" placeholder="Лабиринт по дробям — 5 «Б»"></div>
+
+  <label class="check"><input type="checkbox" name="answers" checked>
+    <span>Добавить лист ответов: лабиринт с закрашенным путём</span></label>
+
+  <button class="btn" type="submit">Создать лабиринт и скачать PDF</button>
 </form>
-<footer>Генератор математических лабиринтов © 2026</footer>
+
+<footer class="foot">
+  <span>Математические лабиринты · 2026</span>
+  <span>Задачи — из банка, ответы считает программа</span>
+</footer>
+
 </div>
 <script>
 const counts = {{ counts|tojson }};
+const gradeEl = document.getElementById('grade');
+const topicEl = document.getElementById('topic');
+const infoEl  = document.getElementById('bankinfo');
 function upd(){
-  const k = document.getElementById('grade').value + '_' + document.getElementById('topic').value;
-  document.getElementById('bankinfo').textContent = 'Задач в банке для этого выбора: ' + (counts[k] || 0);
+  const k = gradeEl.value + '_' + topicEl.value;
+  infoEl.textContent = 'Задач в банке: ' + (counts[k] || 0);
 }
-document.getElementById('grade').onchange = upd;
-document.getElementById('topic').onchange = upd;
+gradeEl.addEventListener('change', upd);
+topicEl.addEventListener('change', upd);
 upd();
 </script>
 </body></html>
