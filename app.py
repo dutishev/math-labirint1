@@ -706,28 +706,50 @@ class MathMaze:
         return path if dfs() else None
 
 
-    def generate_path(self):
-        """Старт — левый верхний угол, финиш — правый нижний.
-        Длина и форма маршрута случайны, поэтому и число верных ответов
-        меняется от лабиринта к лабиринту."""
-        start, goal = 0, self.n - 1
-        span = (goal // self.cols) + (goal % self.cols)   # кратчайший путь
-        lo = max(span, 4)
-        hi = max(lo, int(self.n * 0.7))
-        target = random.randint(lo, hi)
-        tries = 0
-        while target >= lo and tries < 500:
-            tries += 1
-            p = self._random_path(start, goal, target)
-            if p:
-                self.path = p
-                return p
-            if tries % 15 == 0:
-                target -= 1                    # не выходит — просим короче
-        # запасной маршрут: верхняя строка, затем правый столбец
-        self.path = list(range(self.cols)) + \
-                    [r * self.cols + self.cols - 1 for r in range(1, self.rows)]
+    def generate_path(self, tries=10):
+        """Случайные старт, финиш и длина. Маршрут может идти в любую сторону,
+        в том числе вверх и влево."""
+        n, cells = self.n, list(range(self.n))
+        fallback = None
+        for _ in range(tries):
+            start, goal = random.choice(cells), random.choice(cells)
+            span = (abs(goal // self.cols - start // self.cols)
+                    + abs(goal % self.cols - start % self.cols) + 1)
+            if span < 4:
+                continue                      # старт и финиш слишком близко
+            lo = max(span, 5, int(n * 0.30))
+            hi = max(lo, int(n * 0.72))
+            target = random.randint(lo, hi)
+            for _ in range(6):                # пробуем всё более короткие пути
+                p = self._random_path(start, goal, target, budget=5000)
+                if p:
+                    self.path = p
+                    return p
+                target -= max(1, (target - lo) // 4)
+                if target < lo:
+                    break
+            fallback = fallback or (start, goal)
+        start, goal = fallback or (0, n - 1)
+        self.path = self._elbow_path(start, goal)
         return self.path
+
+    def _elbow_path(self, start, goal):
+        """Маршрут «уголком»: сначала по строке, потом по столбцу.
+
+        Клетки касаются друг друга только по порядку, поэтому маршрут
+        годится как запасной при любых start и goal — и тоже может идти
+        вверх или влево, если финиш выше или левее старта.
+        """
+        r0, c0 = divmod(start, self.cols)
+        r1, c1 = divmod(goal, self.cols)
+        path = []
+        step = 1 if c1 >= c0 else -1
+        for c in range(c0, c1 + step, step):
+            path.append(r0 * self.cols + c)
+        step = 1 if r1 >= r0 else -1
+        for r in range(r0 + step, r1 + step, step):
+            path.append(r * self.cols + c1)
+        return path
 
     def _path_ok(self):
         """Путь не касается сам себя по сторонам клеток."""
@@ -835,10 +857,10 @@ def create_maze(topic, grade, cols, rows):
         raise ValueError(f"В банке «{grade}_{topic}» слишком мало подходящих задач ({len(pool)}).")
     maze = MathMaze(cols, rows, topic, grade)
     maze.add_diagonals()
-    maze.generate_path()
+    maze.generate_path()     
     maze.diagonalize()
     maze.fill(pool)
-
+    
     for cell in range(maze.n):
         labs = [lab for e, lab in maze.label.items() if cell in e]
         if len(labs) != len(set(labs)):
@@ -1112,9 +1134,11 @@ def draw_maze_page(c, maze, title, answers=False):
                                         "переходи в следующую клетку → дойди до ФИНИША")
 
 
-def make_pdf(topic, grade, cols, rows, variants, title, with_answers):
+def make_pdf(topic, grade, cols, rows, variants, title=None, with_answers=False):
+    title = title or default_title(grade, topic)
     mazes = [create_maze(topic, grade, cols, rows) for _ in range(variants)]
-    names = [title if variants == 1 else f"{title}. Вариант {k + 1}" for k in range(variants)]
+    names = [title if variants == 1 else f"{title} · Вариант {k + 1}"
+             for k in range(variants)]
     buf = io.BytesIO()
     c = pdf_canvas.Canvas(buf, pagesize=A4)
     c.setTitle(title)
@@ -1128,6 +1152,7 @@ def make_pdf(topic, grade, cols, rows, variants, title, with_answers):
     c.save()
     buf.seek(0)
     return buf
+
 
 
 # ======================================================================
@@ -1309,7 +1334,7 @@ def generate():
         flash("Неверные параметры формы.")
         return redirect(url_for("index"))
 
-    title = request.form.get("title", "").strip()[:80] or f"Лабиринт: {TOPICS[topic]}, {grade} класс"
+    title = request.form.get("title", "").strip()[:80] or default_title(grade, topic)
     with_answers = request.form.get("answers") == "on"
     try:
         pdf = make_pdf(topic, grade, cols, rows, variants, title, with_answers)
